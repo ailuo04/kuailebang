@@ -11,10 +11,7 @@ const { slugForProvider, CLIENT_IDS, normalizeClientIds, modelKey, orderModels }
 const { resolveChatGptExe } = require('./chatgpt-install.js');
 const { relaunchChatGpt } = require('./chatgpt-launch.js');
 const { readChatGptStartupTask, disableChatGptStartupTask } = require('./chatgpt-startup-task.js');
-const { installChatGptBalanceOnPort } = require('./chatgpt-balance.js');
-const { launchChatGptWithUsageStatusline } = require('./chatgpt-statusline.js');
-
-const { launchChatGptWithVoiceInput, startVoiceInputOnPort } = require('./voice-input.js');
+const { findAvailablePort } = require('./cdp.js');
 const { redactDiagnostic } = require('./redact.js');
 const {
   hashPeerToken,
@@ -136,6 +133,7 @@ function dateFileStamp(date = new Date()) {
 
 /**
  * @param {{ ipcMain:any, shell:any, dialog:any, ctx:any, updater?:any, startup?:any,
+ *           resolveExe?:Function, restartClient?:Function, restorePagePlugins?:Function,
  *           onStatus?:(s:any)=>void, onLog?:(e:any)=>void }} deps
  */
 function registerIpc(deps) {
@@ -576,7 +574,12 @@ function registerIpc(deps) {
     const modelIds = Array.isArray(patch.modelIds) ? patch.modelIds : [];
     return ctx.providerClient.testProviderModels(providerId, modelIds, patch.capabilities);
   });
-  handle('gptplus:provider:models:remote', (id) => ctx.providerClient.fetchRemoteModels(id));
+  handle('gptplus:provider:models:remote', (input) => {
+    if (typeof input === 'string') return ctx.providerClient.fetchRemoteModels(input);
+    // 只读取表单快照。请求失败或取消编辑时不改变正在使用的提供商。
+    const draft = sanitizeProviderInput(input);
+    return ctx.providerClient.fetchRemoteModels(null, draft);
+  });
 
   // ---- 对等共享与远端同步 ----
   handle('gptplus:peer:state:get', () => ctx.peerState());
@@ -1279,12 +1282,35 @@ function registerIpc(deps) {
     return err ? { ok: false, error: err } : { ok: true };
   });
 
+  // 重启只等待进程确认。插件独立报告结果，重复点按复用正在进行的恢复任务。
+  const { resolveExe = resolveChatGptExe, restartClient = relaunchChatGpt, restorePagePlugins } = deps;
+  const pluginNames = { 'usage-statusline': '用量信息栏', 'voice-input': '语音输入', balance: '额度显示' };
+  let restoring = null;
+  function restorePlugins(restartPort) {
+    if (restoring && !restartPort) return restoring;
+    const isCurrent = () => restoring === task;
+    const task = Promise.resolve().then(() => restorePagePlugins({ restartPort, isCurrent }))
+      .then((results) => {
+        if (!isCurrent()) return { ok: false, superseded: true, error: '客户端已重新启动' };
+        const failed = results.filter(r => !r.ok && !r.disabled);
+        if (!failed.length) return { ok: true };
+        for (const item of failed) {
+          ctx.log({ level: 'warn', msg: (pluginNames[item.id] || item.id) + '加载失败，' + (item.error || '客户端页面尚未就绪') });
+        }
+        return { ok: false, error: failed.map(r => pluginNames[r.id] || r.id).join('、') + '未就绪' };
+      })
+      .catch(error => ({ ok: false, superseded: !isCurrent(), error: '插件加载失败，' + error.message }))
+      .finally(() => { if (restoring === task) restoring = null; });
+    restoring = task;
+    return task;
+  }
+  handle('gptplus:chatgpt:plugins:retry', () => restorePlugins());
   handle('gptplus:chatgpt:relaunch', async () => {
     // 结束正在运行的 ChatGPT 客户端，再通过 Windows 应用入口重新拉起，使其重新读取配置。
     // 不能直接 spawn 包内 exe：那样会丢掉 MSIX 应用身份，任务栏显示成通用图标，
     // 客户端也未必能正常加载资源。
     const savedPath = store.get().chatgpt?.executablePath || null;
-    let exe = await resolveChatGptExe({ preferredPath: savedPath });
+    let exe = await resolveExe({ preferredPath: savedPath });
     if (!exe) {
       if (typeof dialog?.showOpenDialog === 'function') {
         const picked = await dialog.showOpenDialog({
@@ -1308,50 +1334,26 @@ function registerIpc(deps) {
     }
 
     let result;
+    let restartPort;
     try {
-      const usageStatuslineEnabled = ctx.plugins?.isActive?.('usage-statusline') !== false;
-      const balanceEnabled = ctx.plugins?.isActive?.('usage-statusline') === true && ctx.plugins?.config?.('usage-statusline')?.balance?.enabled === true;
-      const voiceInputEnabled = ctx.plugins?.isActive?.('voice-input') === true;
-      if (usageStatuslineEnabled) {
-        result = await launchChatGptWithUsageStatusline({
-          ctx,
-          launchOptions: { executablePath: exe },
-          wrapperDir: path.join(ctx.paths.APP_DIR, 'cdp'),
-          launch: ({ cdpPort, wrapperDir }) => relaunchChatGpt({
-            executablePath: exe,
-            cdpPort,
-            wrapperDir,
-          }),
-        });
-        if (result?.ok && voiceInputEnabled && result.cdpPort) {
-          try {
-            await startVoiceInputOnPort({ ctx, cdpPort: result.cdpPort });
-          } catch (error) {
-            ctx.log?.({ level: 'warn', msg: '语音输入注入失败: ' + error.message });
-          }
-        }
-        if (result?.ok && balanceEnabled && result.cdpPort) {
-          try { await installChatGptBalanceOnPort({ ctx, cdpPort: result.cdpPort }); }
-          catch (error) { ctx.log?.({ level: 'warn', msg: '用量信息栏额度桥接失败: ' + error.message }); }
-        }
-      } else if (voiceInputEnabled) {
-        result = await launchChatGptWithVoiceInput({
-          ctx,
-          launchOptions: { executablePath: exe },
-          wrapperDir: path.join(ctx.paths.APP_DIR, 'cdp'),
-          launch: ({ cdpPort, wrapperDir }) => relaunchChatGpt({
-            executablePath: exe,
-            cdpPort,
-            wrapperDir,
-          }),
-        });
-      } else {
-        result = await relaunchChatGpt({ executablePath: exe });
-      }
+      const needsPlugins = ['usage-statusline', 'voice-input'].some(id => plugins?.isActive?.(id));
+      if (needsPlugins) restartPort = await findAvailablePort(9229);
+      result = await restartClient({
+        executablePath: exe,
+        ...(restartPort ? { cdpPort: restartPort, wrapperDir: path.join(ctx.paths.APP_DIR, 'cdp') } : {}),
+      });
     } catch (error) {
       result = { ok: false, error: error.message };
     }
     if (result.ok) {
+      restoring = null;
+      if (restartPort) {
+        result.pluginsPending = true;
+        void restorePlugins(restartPort).then(report => {
+          if (!report.ok && !report.superseded) ctx.log({ level: 'warn', pluginWarning: true,
+            msg: 'ChatGPT 已重启，' + report.error + '。可在「插件」页单独重试。' });
+        });
+      }
       ctx.log({
         level: 'info',
         msg: `已重启 ChatGPT 客户端（PID ${result.pid ?? '未知'}`
@@ -1360,7 +1362,7 @@ function registerIpc(deps) {
     } else {
       ctx.log({
         level: 'warn',
-        msg: `重启 ChatGPT 客户端失败（${exe}）: ${result.error || '未知错误'}`,
+        msg: result.unconfirmed ? result.error : `重启 ChatGPT 客户端失败（${exe}）: ${result.error || '未知错误'}`,
       });
     }
     return result;

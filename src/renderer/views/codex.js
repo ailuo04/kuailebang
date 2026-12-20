@@ -6,6 +6,7 @@ import {
   clientConfirm,
   clientPathBar,
   modelHasClient,
+  emptyModelGuidance,
   formatContextBadge,
   contextPresetChips,
 } from './client-ui.js';
@@ -236,6 +237,12 @@ export function renderCodex(root, ctx, actions) {
     const gateway = state.gateway || state.status?.gateway || {};
     viewState.injectWarning = null;
     if (!inject.enabled) {
+      if (!models.length && !state.models?.length && !state.status?.models) {
+        const guide = emptyModelGuidance(ctx);
+        ctx.toast(guide.text, 'warn');
+        guide.run();
+        return;
+      }
       if (!models.length) {
         viewState.injectWarning = { text: '没有分配给 Codex 的已启用模型，请在下方为 Codex 启用模型。' };
       } else if (!gateway.enabled || !gateway.running) {

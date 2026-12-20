@@ -15,6 +15,7 @@ const CHATGPT_IMAGE = 'ChatGPT.exe';
 const DEFAULT_POLL_MS = 300;
 const DEFAULT_EXIT_TIMEOUT_MS = 8000;
 const DEFAULT_LAUNCH_TIMEOUT_MS = 15000;
+const DEFAULT_RELAUNCH_TIMEOUT_MS = 30000;
 const DEFAULT_TASKLIST_TIMEOUT_MS = 4000;
 const DEFAULT_TASKKILL_TIMEOUT_MS = 8000;
 
@@ -214,6 +215,29 @@ async function listChatGptPids(options = {}) {
   return parseTasklistPids(raw, imageName);
 }
 
+// 手动重启只识别本次登录、所选安装路径下的客户端。显式标记空结果，
+// 避免 PowerShell 失败或超时时被当成客户端已经退出。
+async function listDesktopPids(exe, run = execText) {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$exe = '" + powershellLiteral(exe) + "'",
+    '$session = [Diagnostics.Process]::GetCurrentProcess().SessionId',
+    '$name = [IO.Path]::GetFileNameWithoutExtension($exe)',
+    '$ids = foreach ($p in [Diagnostics.Process]::GetProcessesByName($name)) {',
+    '  if (!$p.HasExited -and $p.SessionId -eq $session) {',
+    '    $file = $p.MainModule.FileName',
+    '    if (!$file) { throw "Unavailable process path" }',
+    '    if ($file -eq $exe) { $p.Id }',
+    '  }',
+    '}',
+    'Write-Output ("PIDS:" + ($ids -join ","))',
+  ].join('\n');
+  const raw = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], DEFAULT_TASKLIST_TIMEOUT_MS);
+  const match = /^PIDS:([1-9]\d*(?:,[1-9]\d*)*)?$/.exec(String(raw || '').trim());
+  if (!match) throw new Error('无法查询当前会话的 ChatGPT 进程');
+  return match[1] ? match[1].split(',').map(Number) : [];
+}
+
 /**
  * 从正在运行的 ChatGPT 主进程命令行里找出调试端口。
  * gpt++ 通过带 --remote-debugging-port 的启动脚本拉起客户端，重启 gpt++ 后靠它重新接上状态栏。
@@ -288,7 +312,7 @@ async function waitFor(check, { timeoutMs, pollMs, sleep, now }) {
  *   exitTimeoutMs?: number,
  *   launchTimeoutMs?: number,
  * }} [options]
- * @returns {Promise<{ok:boolean, exe?:string, pid?:number, error?:string}>}
+ * @returns {Promise<{ok:boolean, exe?:string, pid?:number, unconfirmed?:boolean, error?:string}>}
  */
 async function relaunchChatGpt(options = {}) {
   const resolveExe = options.resolveExe || resolveChatGptExe;
@@ -302,19 +326,16 @@ async function relaunchChatGpt(options = {}) {
     : DEFAULT_EXIT_TIMEOUT_MS;
   const launchTimeoutMs = Number.isFinite(options.launchTimeoutMs)
     ? options.launchTimeoutMs
-    : DEFAULT_LAUNCH_TIMEOUT_MS;
+    : DEFAULT_RELAUNCH_TIMEOUT_MS;
 
   let exe = String(options.executablePath || '').trim() || null;
   if (!exe) exe = await resolveExe({ preferredPath: options.preferredPath || null });
   if (!exe) return { ok: false, error: '找不到 ChatGPT.exe' };
 
-  // 用实际解析到的 exe 名称结束/查找进程：不同电脑、不同安装方式下
-  // 可执行文件不一定叫 ChatGPT.exe（手动选择的安装路径尤其如此）。
-  const imageName = imageNameFromPath(exe);
-  const listPids = options.listPids
-    || (() => listChatGptPids({ execText: options.execText, imageName }));
-  const kill = options.kill
-    || (() => killChatGpt({ execText: options.execText, imageName }));
+  const run = options.execText || execText;
+  const listPids = options.listPids || (() => listDesktopPids(exe, run));
+  const kill = options.kill || ((ids) => run('taskkill.exe',
+    [...ids.flatMap((id) => ['/PID', String(id)]), '/F', '/T'], DEFAULT_TASKKILL_TIMEOUT_MS));
 
   // 先确认包安装的客户端有可用的应用入口，再结束旧进程。
   // 否则入口解析失败时会把用户正在用的 ChatGPT 关掉，却拉不起来。
@@ -335,16 +356,33 @@ async function relaunchChatGpt(options = {}) {
     }
   }
 
-  const before = await listPids();
-  await kill();
-
-  // 等旧进程真正退出，避免新进程和正在退出的单实例锁撞车。
-  const stopped = await waitFor(async () => {
-    const current = await listPids();
-    return current.every((pid) => !before.includes(pid));
-  }, { timeoutMs: exitTimeoutMs, pollMs, sleep, now });
-  if (!stopped) {
-    return { ok: false, error: 'ChatGPT 没有退出，请手动关闭客户端后重试' };
+  let queryFailed = false;
+  async function readPids() {
+    try {
+      const ids = await listPids();
+      queryFailed = false;
+      return ids;
+    } catch {
+      queryFailed = true;
+      return null;
+    }
+  }
+  let before = await readPids();
+  if (!before) {
+    await sleep(pollMs);
+    before = await readPids();
+  }
+  if (!before) return { ok: false, error: '无法查询 ChatGPT 进程，未关闭客户端。请检查系统权限后重试' };
+  if (before.length) {
+    await kill(before);
+    const stopped = await waitFor(async () => {
+      const current = await readPids();
+      return current && current.every((pid) => !before.includes(pid));
+    }, { timeoutMs: exitTimeoutMs, pollMs, sleep, now });
+    if (!stopped) {
+      return { ok: false, error: queryFailed ? '无法确认 ChatGPT 是否退出，请检查客户端状态'
+        : 'ChatGPT 没有退出，请手动关闭客户端后重试' };
+    }
   }
 
   const launched = await launch({
@@ -364,12 +402,15 @@ async function relaunchChatGpt(options = {}) {
   // explorer.exe 的 shell 激活是异步的：必须确认 ChatGPT.exe 真的起来了，才能算重启成功。
   let pid = null;
   const started = await waitFor(async () => {
-    const current = await listPids();
-    pid = current.find((item) => !before.includes(item)) || null;
+    // 已经确认旧进程退出，Windows 可能复用刚释放的 PID。
+    const current = await readPids();
+    pid = current?.[0] || null;
     return pid !== null;
   }, { timeoutMs: launchTimeoutMs, pollMs, sleep, now });
   if (!started) {
-    return { ok: false, error: '没有检测到重启后的 ChatGPT 进程，请手动打开客户端' };
+    return { ok: false, unconfirmed: true, error: queryFailed
+      ? '启动请求已发送，但无法查询 ChatGPT 进程。请查看客户端是否已打开'
+      : '启动请求已发送，尚未检测到 ChatGPT 进程。请查看客户端是否已打开' };
   }
 
   return { ok: true, exe, pid, ...(launched.appId ? { appId: launched.appId } : {}) };

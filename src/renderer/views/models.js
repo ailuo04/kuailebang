@@ -1,5 +1,5 @@
 // 三个客户端共用的模型管理表和拖动排序交互。
-import { CLIENT_NAMES, CLIENT_ORDER, applyPartitionResult, clientButton, modelHasClient } from './client-ui.js';
+import { CLIENT_NAMES, CLIENT_ORDER, applyPartitionResult, clientButton, emptyModelGuidance, modelHasClient } from './client-ui.js';
 
 const filters = new Map();
 const viewState = { busy: false };
@@ -91,10 +91,12 @@ export function renderModels(ctx, clientId, defaultModel = '') {
     });
 
     if (!rows.length) {
+      const guide = emptyModelGuidance(ctx);
       rowsBox.replaceChildren(el('div', { class: 'log-empty' }, [
         el('div', { text: orderedModels.length ? '没有匹配的模型' : '还没有可用模型' }),
         orderedModels.length ? el('span', { class: 'hint', text: '清空搜索或切换为全部模型。' })
-          : clientButton(ctx, '去添加提供商', () => ctx.navigate('providers'), { icon: 'plus' }),
+          : el('span', { class: 'hint', text: guide.text }),
+        orderedModels.length ? null : clientButton(ctx, guide.action, guide.run, { icon: 'plus' }),
       ]));
       return;
     }

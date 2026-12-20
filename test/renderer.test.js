@@ -2801,6 +2801,14 @@ test('侧栏单击立即重启 ChatGPT：撤下红色警示，失败时恢复', 
     assert.equal(isDanger(), false);
     assert.match(buttonText(), /^重启 ChatGPT$/, '成功后恢复为普通重启入口');
 
+    assert.doesNotMatch(nodes.get('toast-root').allText(), /模型清单已加载/);
+    click(button());
+    await simulateWrite();
+    resolveRelaunch({ ok: true });
+    await flush();
+    assert.equal(appMod.state.relaunchNeeded, true, '重启途中写入的新配置仍需重启');
+    assert.equal(isDanger(), true);
+
     // 失败路径：红色警示必须回来，用户才知道配置仍未生效。
     await simulateWrite();
     click(button());
@@ -3118,7 +3126,7 @@ test('提供商页：测试连接 / 删除 / 保存 / 从 /models 拉取都能�
     await flush();
     assert.deepEqual(callsOf(ctx, 'deleteProvider'), [['deleteProvider', 'p_demo0001']], '确认后应调用 deleteProvider');
 
-    // --- 新建提供商：先保存，再从 /models 拉取（一步完成）---
+    // --- 新建提供商：拉取成功后一次保存手填和远端模型---
     const fresh = fixtureState({ providers: [], models: [] });
     const formCtx = makeCtx(appMod, fresh);
     providersMod.openProviderForm(formCtx, null);
@@ -3141,15 +3149,16 @@ test('提供商页：测试连接 / 删除 / 保存 / 从 /models 拉取都能�
     click(buttonsWithText(modal, '从 /models 拉取')[0]);
     await flush();
     const saved = callsOf(formCtx, 'saveProvider');
-    assert.equal(saved.length, 1, '新提供商点拉取时应先保存');
+    assert.equal(saved.length, 1, '新提供商仅保存一次');
     assert.equal(saved[0][1].name, '新接口');
     assert.equal(saved[0][1].baseUrl, 'api.example.com/v1');
-    assert.equal(saved[0][1].models.length, 1, '手填的模型行会一起保存');
+    assert.deepEqual(saved[0][1].models.map(m => m.id), ['my-model', 'gpt-6.1-sol', 'deepseek-v4']);
     assert.equal(saved[0][1].models[0].id, 'my-model');
 
     const pulled = callsOf(formCtx, 'fetchRemoteModels');
-    assert.equal(pulled.length, 1, '保存后应继续拉取 /models');
-    assert.equal(pulled[0][1], 'p_new1', '拉取要带上刚分配的 id');
+    assert.equal(pulled.length, 1);
+    assert.equal(pulled[0][1].baseUrl, 'api.example.com/v1');
+    assert.ok(formCtx._calls.indexOf(pulled[0]) < formCtx._calls.indexOf(saved[0]));
 
     const values = modal.findTag('input').map((n) => n.value);
     assert.ok(values.includes('deepseek-v4'), '拉取到的新模型应填进表单');
@@ -4018,6 +4027,13 @@ test('插件市场：展示三个内置插件并支持配置、启停与卸载�
     });
     const calls = [];
     const ctx = makeCtx(appMod, state, calls);
+    const retryActions = new FakeNode('div');
+    ctx.api.retryChatGptPlugins = async () => ({ ok: false, error: '语音输入未就绪' });
+    pluginsMod.renderPlugins(new FakeNode('main'), ctx, retryActions);
+    click(buttonsWithText(retryActions, '重试加载插件')[0]);
+    await flush();
+    assert.ok(calls.some(c => c[0] === 'toast' && c[1] === 'warn' && c[2].includes('语音输入未就绪')));
+    assert.equal(callsOf(ctx, 'relaunchChatGpt').length, 0);
     ctx.api.setPluginEnabled = async (patch) => {
       calls.push(['setPluginEnabled', patch]);
       const plugin = state.plugins.find((item) => item.id === patch.id);
@@ -4930,4 +4946,93 @@ test('底部状态栏采用可点击的清晰链路胶囊并统一展示 Codex /
   assert.doesNotMatch(appSrc, /class:\s*'flow-key',\s*text:\s*'ChatGPT'/, '底栏不应残留旧版 ChatGPT 客户端名称');
   assert.match(cssSrc, /\.flow-pill\s*\{/, 'styles.css 应定义 .flow-pill 胶囊样式');
   assert.match(cssSrc, /\.flow-clients\s*\{/, 'styles.css 应定义 .flow-clients 容器样式');
+});
+
+test('首次添加提供商时保存和拉取均一次写入完整清单，空响应不写入', async (t) => {
+  const tmp = copyRendererToTemp();
+  t.after(() => {
+    delete globalThis.document; delete globalThis.window; delete globalThis.navigator;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const app = await import(pathToFileURL(path.join(tmp, 'app.js')).href);
+  const providers = await import(pathToFileURL(path.join(tmp, 'views/providers.js')).href);
+  installFakeDom();
+  for (const action of ['保存提供商', '从 /models 拉取', 'empty', 'failed']) {
+    const ctx = makeCtx(app, fixtureState({ providers: [], models: [] }));
+    providers.openProviderForm(ctx);
+    const modal = callsOf(ctx, 'openModal')[0][1];
+    const fields = modal.findTag('input');
+    type(fields[0], '测试');
+    type(fields[1], 'example.test');
+    const bad = action === 'empty' || action === 'failed';
+    if (bad) ctx.api.fetchRemoteModels = async () => ({ ok: action === 'empty', models: [], error: '无法访问' });
+    click(buttonsWithText(modal, bad ? '保存提供商' : action)[0]);
+    await flush();
+    const saves = callsOf(ctx, 'saveProvider');
+    if (bad) {
+      assert.equal(saves.length, 0);
+      assert.match(modal.allText(), /手动.*模型 ID/);
+      click(buttonsWithText(modal, '添加一行')[0]);
+      type(modal.find('mrow').at(-1).findTag('input')[0], 'manual');
+      click(buttonsWithText(modal, '保存提供商')[0]);
+      await flush();
+      assert.equal(ctx.state.providers[0].models[0].id, 'manual');
+    } else {
+      assert.equal(saves.length, 1);
+      assert.deepEqual(saves[0][1].models.map(m => m.id), ['gpt-6.1-sol', 'deepseek-v4']);
+    }
+  }
+});
+
+test('编辑提供商后拉取使用当前表单，响应过期时不把旧模型加入新地址', async (t) => {
+  const tmp = copyRendererToTemp();
+  t.after(() => {
+    delete globalThis.document; delete globalThis.window; delete globalThis.navigator;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const app = await import(pathToFileURL(path.join(tmp, 'app.js')).href);
+  const providers = await import(pathToFileURL(path.join(tmp, 'views/providers.js')).href);
+  installFakeDom();
+  const ctx = makeCtx(app, fixtureState());
+  const original = ctx.state.providers[0];
+  providers.openProviderForm(ctx, original.id);
+  const modal = callsOf(ctx, 'openModal')[0][1];
+  const fields = modal.findTag('input');
+  type(fields[1], 'new.example.test');
+  type(fields[2], 'test-key');
+  let finish, request;
+  ctx.api.fetchRemoteModels = input => new Promise(resolve => { request = input; finish = resolve; });
+  click(buttonsWithText(modal, '从 /models 拉取')[0]);
+  await flush();
+  assert.equal(request.baseUrl, 'new.example.test');
+  assert.equal(request.apiKey, 'test-key');
+  type(fields[1], 'another.example.test');
+  finish({ ok: true, models: [{id:'stale-model'}] });
+  await flush();
+  assert.equal(modal.findTag('input').some(n => n.value === 'stale-model'), false);
+  assert.equal(callsOf(ctx, 'saveProvider').length, 0);
+  assert.equal(ctx.state.providers[0].baseUrl, 'https://mhapi.example/v1');
+});
+
+test('有提供商但无模型时，总览和客户端引导编辑已有提供商', async (t) => {
+  const tmp = copyRendererToTemp();
+  t.after(() => {
+    delete globalThis.document; delete globalThis.window; delete globalThis.navigator;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const app = await import(pathToFileURL(path.join(tmp, 'app.js')).href);
+  const home = await import(pathToFileURL(path.join(tmp, 'views/home.js')).href);
+  const models = await import(pathToFileURL(path.join(tmp, 'views/models.js')).href);
+  installFakeDom();
+  const state = fixtureState({ models: [], providers: [{ id: 'demo', name: 'Demo', models: [] }], inject: {enabled:false} });
+  state.status.models = 0;
+  const ctx = makeCtx(app, state);
+  const root = new FakeNode('main');
+  home.renderHome(root,ctx,new FakeNode('div'));
+  click(root.find('switch')[0]);
+  await flush();
+  assert.deepEqual(callsOf(ctx, 'openProviderForm').at(-1), ['openProviderForm','demo']);
+  renderCodexModelTable(models,root,ctx);
+  click(buttonsWithText(root, '编辑提供商')[0]);
+  assert.equal(callsOf(ctx, 'openProviderForm').length, 2);
 });

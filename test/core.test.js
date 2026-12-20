@@ -3226,3 +3226,23 @@ test('千问实时识别：凭据加密落盘、重新加载可用，插件界�
   assert.deepEqual(reloaded.config('voice-input').realtime, realtime);
   assert.throws(() => createStore({ configPath }), /系统安全存储/);
 });
+
+test('拉取表单中未保存的接口时使用新地址和请求头，不修改已有提供商', async (t) => {
+  const dir = tmpDir('draft-models');
+  cleanup(t, dir);
+  const store = createStore({ configPath: path.join(dir, 'config.json') });
+  const existing = store.upsertProvider({ name: 'old', baseUrl: 'https://old.test/v1', apiKey: 'old-key', models: [{id:'keep'}] });
+  const before = store.get();
+  let seen;
+  const providerClient = createProviderClient({ store, fetchImpl: async (url, opts) => {
+    seen = [url, new Headers(opts.headers).get('authorization'), new Headers(opts.headers).get('x-test')];
+    return new Response(JSON.stringify({data:[{id:'sample'}]}));
+  }});
+  const handlers = new Map();
+  require('../src/core/ipc.js').registerIpc({ipcMain:{handle:(k,h)=>handlers.set(k,h)},ctx:{store,providerClient,onLogEvent(){},log(){}}});
+  const pull = handlers.get('gptplus:provider:models:remote');
+  const result = await pull(null, {id:existing.id,name:'new',baseUrl:'new.test',apiKey:'new-key',api:'openai',headers:{'X-Test':'test'}});
+  assert.deepEqual(seen,['https://new.test/v1/models','Bearer new-key','test']);
+  assert.equal(result.models[0].id,'sample');
+  assert.deepEqual(store.get(),before);
+});

@@ -288,10 +288,10 @@ test('启动后没有检测到新进程时报告失败，避免界面误报重�
   options.listPids = async () => running.slice();
   options.kill = async () => { running = []; };
   options.launch = async () => ({ ok: true });
-  assert.deepEqual(await relaunchChatGpt(options), {
-    ok: false,
-    error: '没有检测到重启后的 ChatGPT 进程，请手动打开客户端',
-  });
+  const result = await relaunchChatGpt(options);
+  assert.equal(result.ok, false);
+  assert.equal(result.unconfirmed, true);
+  assert.match(result.error, /尚未检测到 ChatGPT 进程/);
 });
 
 test('重启默认通过 Windows 应用入口唤起 ChatGPT，而不是直接 spawn 包内 exe', async () => {
@@ -374,27 +374,21 @@ test('进程查询与结束会跟随实际 exe 名称，而不是写死 ChatGPT.
   ), [202]);
 });
 
-test('重启流程用解析到的 exe 名称结束旧进程', async () => {
+test('重启仅结束所选客户端当前会话的 PID，不按镜像名批量结束', async () => {
   const calls = [];
-  const execText = async (command, args) => {
-    calls.push([command, args]);
-    return '';
-  };
-  const result = await relaunchChatGpt({
-    executablePath: 'D:\\Portable\\MyChatGPT.exe',
-    execText,
-    launch: async () => ({ ok: false, error: 'stop here' }),
-    sleep: async () => {},
-    pollMs: 0,
-    exitTimeoutMs: 0,
-    launchTimeoutMs: 0,
+  const { options } = relaunchOptions({
+    listPids: undefined, kill: undefined,
+    execText: async (command, args) => {
+      calls.push([command,args]);
+      if (command === 'taskkill.exe') return '';
+      return calls.length === 1 ? 'PIDS:321,322' : calls.length === 3 ? 'PIDS:' : 'PIDS:405';
+    },
   });
-  assert.deepEqual(result, { ok: false, error: 'stop here' });
-  assert.deepEqual(calls[0], [
-    'tasklist.exe',
-    ['/FI', 'IMAGENAME eq MyChatGPT.exe', '/FO', 'CSV', '/NH'],
+  const result = await relaunchChatGpt(options);
+  assert.equal(result.pid,405);
+  assert.deepEqual(calls.filter(([cmd])=>cmd==='taskkill.exe'), [
+    ['taskkill.exe', ['/PID','321','/PID','322','/F','/T']],
   ]);
-  assert.deepEqual(calls[1], ['taskkill.exe', ['/IM', 'MyChatGPT.exe', '/F', '/T']]);
 });
 
 test('开机自启动校验同样使用配置里实际 exe 的进程名', async () => {
@@ -615,4 +609,34 @@ test('findChatGptDebugPort extracts the debug port from the running client comma
   assert.match(calls[0].args.join(' '), /remote-debugging-port/);
   assert.equal(await findChatGptDebugPort({ execText: async () => '' }), null);
   assert.equal(await findChatGptDebugPort({ execText: async () => '--remote-debugging-port=0' }), null);
+});
+
+test('重启允许客户端在 15 秒后出现，并识别退出后复用的 PID', async () => {
+  const clock = fakeClock();
+  let old = true;
+  const { options } = relaunchOptions({
+    ...clock, launchTimeoutMs: undefined,
+    listPids: async () => old || clock.now() >= 18000 ? [101] : [],
+    kill: async () => { old = false; },
+  });
+  assert.equal((await relaunchChatGpt(options)).pid, 101);
+});
+
+test('进程查询不可用时不结束客户端，也不把空输出当作退出成功', async () => {
+  const { calls, options } = relaunchOptions({ listPids: undefined, execText: async () => '' });
+  const result = await relaunchChatGpt(options);
+  assert.deepEqual(calls, []);
+  assert.match(result.error, /查询|确认/);
+});
+
+test('重启期间进程查询短暂失败会重试，不提前启动第二个客户端', async () => {
+  let n = 0;
+  const { options } = relaunchOptions({
+    listPids: async () => {
+      if (++n === 2 || n === 4) throw new Error('暂时无法查询');
+      return n === 1 ? [101] : n === 3 ? [] : [202];
+    },
+    launch: async () => { assert.equal(n, 3); return { ok: true }; },
+  });
+  assert.equal((await relaunchChatGpt(options)).pid, 202);
 });

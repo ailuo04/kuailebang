@@ -1288,6 +1288,8 @@ export function openProviderForm(ctx, providerId = null, options = {}) {
 
   const draft = {
     id: existing ? existing.id : null,
+    hadModels: !!existing?.models?.length,
+    closed: false,
     name: existing ? existing.name : '',
     baseUrl: existing ? existing.baseUrl : '',
     apiKey: existing ? existing.apiKey || '' : '',
@@ -1303,6 +1305,7 @@ export function openProviderForm(ctx, providerId = null, options = {}) {
       enabled: m.enabled !== false,
       reasoning: !!m.reasoning,
       ...(Array.isArray(m.clients) ? { clients: [...m.clients] } : {}),
+      isNew: m.isNew === true, detected: m.detected !== false, missingSince: m.missingSince,
     })),
     revealed: false,
     busy: false,
@@ -1454,7 +1457,7 @@ export function openProviderForm(ctx, providerId = null, options = {}) {
       ? `共 ${draft.models.length} 个模型，${on} 个会注入 ChatGPT${
           draft.filter ? `（当前过滤显示 ${visibleCount} 个）` : ''
         }`
-      : '清单为空时保存不会报错，但该提供商不会贡献任何模型';
+      : '首次保存时自动拉取模型，也可以手动填写模型 ID';
   }
 
   function renderRows() {
@@ -1471,7 +1474,7 @@ export function openProviderForm(ctx, providerId = null, options = {}) {
       rowsBox.replaceChildren(
         el('div', { class: 'model-rows-empty' }, [
           el('div', { text: '还没有模型' }),
-          el('div', { class: 'faint', text: '点「添加一行」手动填写，或保存后点「从 /models 拉取」自动填充' }),
+          el('div', { class: 'faint', text: '点「添加一行」手动填写模型 ID，或从 /models 拉取。新增模型默认启用并开启推理。' }),
         ]),
       );
     } else if (!rows.length) {
@@ -1544,9 +1547,15 @@ export function openProviderForm(ctx, providerId = null, options = {}) {
   const pullBtn = el('button', {
     class: 'btn btn-sm btn-accent',
     type: 'button',
-    title: '请求该提供商的 /models 并合并进下面的清单',
-    on: { click: () => pullModels(ctx, draft, refs, saveBtn, afterRowsChange) },
-  }, [icon('refresh', 13), el('span', { text: '从 /models 拉取' })]);
+    title: '请求当前表单中的接口，合并模型并保留已有启用状态',
+    on: { click: () => saveDraft(ctx, draft, refs, saveBtn, { pull: true }) },
+  }, [icon('refresh', 13), el('span', { text: draft.hadModels ? '从 /models 拉取预览' : '从 /models 拉取并保存' })]);
+  refs.pullBtn = pullBtn;
+  refs.refreshModels = renderRows;
+  refs.saveEmpty = el('button', {
+    class: 'btn btn-sm btn-ghost', type: 'button', hidden: true,
+    on: { click: () => saveDraft(ctx, draft, refs, saveBtn, { allowEmpty: true }) },
+  }, [el('span', { text: '仍保存空清单' })]);
 
   const noteBox = el('div');
 
@@ -1563,10 +1572,6 @@ export function openProviderForm(ctx, providerId = null, options = {}) {
     );
   }
 
-  function afterRowsChange() {
-    renderRows();
-  }
-
   function clearError(node) {
     if (node) node.textContent = '';
   }
@@ -1581,6 +1586,7 @@ export function openProviderForm(ctx, providerId = null, options = {}) {
 
   const body = el('div', { class: 'modal-body' }, [
     noteBox,
+    refs.saveEmpty,
     el('div', { class: 'field' }, [
       el('label', { class: 'label' }, [el('span', { text: '名称' }), el('span', { class: 'req', text: '*' })]),
       nameInput,
@@ -1721,7 +1727,7 @@ export function openProviderForm(ctx, providerId = null, options = {}) {
 
   renderRows();
   if (draft.filter) filterInput.value = draft.filter;
-  ctx.openModal(modal, {});
+  ctx.openModal(modal, { onClose: () => { draft.closed = true; } });
 }
 
 // ============ 保存 ============
@@ -1758,7 +1764,7 @@ function parseHeaders(text) {
  * @param {any} draft
  * @param {any} refs
  * @param {HTMLElement} saveBtn
- * @param {{ keepOpen?: boolean }} [opts] keepOpen=true 时不关弹窗（用于「保存后继续拉取模型」）
+ * @param {{ pull?: boolean, allowEmpty?: boolean }} [opts]
  * @returns {Promise<{ ok: boolean, saved?: any }>}
  */
 async function saveDraft(ctx, draft, refs, saveBtn, opts = {}) {
@@ -1806,34 +1812,67 @@ async function saveDraft(ctx, draft, refs, saveBtn, opts = {}) {
       ...(Array.isArray(m.clients) ? { clients: [...m.clients] } : {}),
       ...(m.isNew === true ? { isNew: true } : {}),
       ...(m.detected === false ? { detected: false } : {}),
-      ...(Number.isFinite(Number(m.missingSince)) ? { missingSince: Number(m.missingSince) } : {}),
+      ...(m.missingSince != null && Number.isFinite(Number(m.missingSince)) ? { missingSince: Number(m.missingSince) } : {}),
     });
   }
-  draft.models = cleanedModels;
+  const pulling = opts.pull || (!cleanedModels.length && !draft.hadModels && !opts.allowEmpty);
+  refs.saveEmpty.hidden = true;
+  if (!cleanedModels.length && !pulling && !opts.allowEmpty) {
+    refs.note('warn', '清空模型后，该提供商将不再提供任何模型。请确认是否仍要保存。');
+    refs.saveEmpty.hidden = false;
+    return { ok: false };
+  }
 
-  const before = new Set((ctx.state.providers || []).map((p) => p.id));
+  const input = {
+    id: draft.id || undefined, name: draft.name.trim(), baseUrl: draft.baseUrl.trim(),
+    apiKey: draft.apiKey, api: draft.api, headers: parsedHeaders.headers,
+    clients: [...draft.clients], enabled: draft.enabled,
+  };
+  const before = new Set((ctx.state.providers || []).map(p => p.id));
+  const labelNode = saveBtn.lastElementChild;
+  const oldLabel = labelNode.textContent;
   draft.busy = true;
-  if (saveBtn) {
-    saveBtn.classList.add('is-busy');
-    saveBtn.disabled = true;
-  }
-  const labelNode = saveBtn ? saveBtn.lastElementChild : null;
-  const oldLabel = labelNode ? labelNode.textContent : '';
-  if (labelNode) labelNode.textContent = '保存中…';
-
+  saveBtn.disabled = refs.pullBtn.disabled = true;
+  saveBtn.classList.add('is-busy');
+  labelNode.textContent = pulling ? '拉取中…' : '保存中…';
   try {
-    const list = await ctx.api.saveProvider({
-      id: draft.id || undefined,
-      name: String(draft.name).trim(),
-      baseUrl: String(draft.baseUrl).trim(),
-      apiKey: draft.apiKey,
-      api: draft.api,
-      clients: [...draft.clients],
-      headers: { ...parsedHeaders.headers },
-      // 传副本：保存之后还会继续拉取 /models 并修改 draft.models，别让已提交的载荷被后续改动带偏
-      models: draft.models.map((m) => ({ ...m })),
-      enabled: draft.enabled,
-    });
+    if (pulling) {
+      const snapshot = () => JSON.stringify([draft.name, draft.baseUrl, draft.api, draft.apiKey,
+        draft.headersText, draft.models, draft.clients, draft.enabled]);
+      const started = snapshot();
+      let response;
+      try {
+        response = await ctx.api.fetchRemoteModels(input);
+      } catch (err) {
+        response = { ok: false, error: ctx.describeError(err) };
+      }
+      if (draft.closed) return { ok: false };
+      if (started !== snapshot()) {
+        refs.note('warn', '表单已修改，请重新拉取模型。');
+        ctx.toast('表单已修改，已忽略上一次拉取结果', 'warn');
+        return { ok: false };
+      }
+      if (!response?.ok || !response.models?.length) {
+        const why = response?.ok ? '接口返回了 0 个模型' : '拉取失败，' + (response?.error || '未知错误');
+        const msg = why + '。未保存修改，可点「添加一行」手动填写模型 ID。';
+        refs.note('warn', msg);
+        refs.saveEmpty.hidden = !!cleanedModels.length || draft.hadModels;
+        ctx.toast(msg, 'warn');
+        ctx.logLocal('warn', msg);
+        return { ok: false };
+      }
+      mergeRemoteModels(cleanedModels, response.models);
+      draft.models = cleanedModels;
+      refs.refreshModels();
+      if (draft.hadModels) {
+        const msg = '已拉取 ' + response.models.length + ' 个模型，点「保存修改」写入清单。';
+        refs.note('info', msg);
+        ctx.toast(msg, 'info');
+        return { ok: true };
+      }
+      labelNode.textContent = '保存中…';
+    }
+    const list = await ctx.api.saveProvider({ ...input, models: cleanedModels.map(m => ({ ...m })) });
     ctx.state.providers = list;
     markRelaunchIfInjected(ctx);
     // 新建时不能用「不在旧快照里」直接认定第一条就是刚存的：快照可能过期（别处也加过提供商），
@@ -1847,20 +1886,18 @@ async function saveDraft(ctx, draft, refs, saveBtn, opts = {}) {
     const name = saved ? saved.name : String(draft.name).trim();
     const modelCount = saved ? (saved.models || []).length : draft.models.length;
 
-    if (opts.keepOpen) {
-      // 弹窗留着继续拉取模型：只更新标题与保存按钮文案，页面在后台刷新
-      if (refs.titleNode) refs.titleNode.textContent = `编辑「${name}」`;
-      if (refs.subNode) refs.subNode.textContent = `id: ${draft.id}`;
-      if (labelNode) labelNode.textContent = '保存修改';
-      ctx.toast(`已保存「${name}」· ${modelCount} 个模型`, 'ok');
-      ctx.logLocal('info', `提供商已保存：${name}（${modelCount} 个模型）`);
-      ctx.renderChrome();
-      return { ok: true, saved };
+    const message = '已保存「' + name + '」· ' + modelCount + ' 个模型';
+    ctx.toast(message, modelCount ? 'ok' : 'warn');
+    ctx.logLocal('info', message);
+    if (opts.pull && !draft.closed) {
+      draft.hadModels = true;
+      refs.titleNode.textContent = '编辑「' + name + '」';
+      refs.subNode.textContent = 'id: ' + draft.id;
+      refs.pullBtn.lastElementChild.textContent = '从 /models 拉取预览';
+      refs.note('ok', '已完成手动 /models 检查并保存。新增模型默认启用并开启推理，可直接关闭。');
+    } else if (!draft.closed) {
+      ctx.closeProviderForm();
     }
-
-    ctx.toast(`已保存「${name}」· ${modelCount} 个模型`, 'ok');
-    ctx.logLocal('info', `提供商已保存：${name}（${modelCount} 个模型）`);
-    ctx.closeProviderForm();
     await ctx.reload('providers');
     return { ok: true, saved };
   } catch (err) {
@@ -1868,11 +1905,9 @@ async function saveDraft(ctx, draft, refs, saveBtn, opts = {}) {
     return { ok: false };
   } finally {
     draft.busy = false;
-    if (saveBtn) {
-      saveBtn.classList.remove('is-busy');
-      saveBtn.disabled = false;
-    }
-    if (labelNode && !opts.keepOpen) labelNode.textContent = oldLabel;
+    saveBtn.classList.remove('is-busy');
+    saveBtn.disabled = refs.pullBtn.disabled = false;
+    labelNode.textContent = draft.id ? '保存修改' : oldLabel;
   }
 }
 
@@ -1882,79 +1917,27 @@ function markRelaunchIfInjected(ctx) {
   if (inject && inject.enabled) ctx.markRelaunchNeeded?.();
 }
 
-// ============ 从 /models 拉取 ============
-async function pullModels(ctx, draft, refs, saveBtn, afterRowsChange) {
-  if (draft.busy) {
-    ctx.toast('上一条操作还没完成，请稍候', 'warn');
-    return;
-  }
-
-  // 新提供商还没有 id，主进程无法定位它：先在原地保存（不关弹窗），再拉取
-  if (!draft.id) {
-    const res = await saveDraft(ctx, draft, refs, saveBtn, { keepOpen: true });
-    if (!res.ok) return;
-    if (refs.note) {
-      refs.note('info', `已保存并分配 id ${draft.id}，正在请求 /models …`);
+// 仅合并成功返回的非空清单。保留本地启用状态、显示名和客户端分配。
+function mergeRemoteModels(models, remote) {
+  const byId = new Map(models.map(model => [model.id, model]));
+  const detected = new Set();
+  for (const item of remote) {
+    const id = String(item?.id || '').trim();
+    if (!id || detected.has(id)) continue;
+    detected.add(id);
+    const existing = byId.get(id);
+    if (existing) {
+      delete existing.detected;
+      delete existing.isNew;
+      delete existing.missingSince;
+    } else {
+      models.push({ id, label: String(item.label || id).trim() || id, enabled: true, reasoning: true, isNew: true });
     }
   }
-  await doPull(ctx, draft, refs, afterRowsChange);
-}
-
-async function doPull(ctx, draft, refs, afterRowsChange) {
-  if (!draft.id) {
-    ctx.toast('请先保存提供商，再拉取 /models', 'warn');
-    return;
-  }
-  draft.busy = true;
-  try {
-    const res = await ctx.api.fetchRemoteModels(draft.id);
-    if (!res || !res.ok) {
-      const why = (res && res.error) || '未知错误';
-      ctx.toast(`拉取失败：${why}`, 'error');
-      ctx.logLocal('error', `拉取 /models 失败（${draft.name}）：${why}`);
-      return;
-    }
-    const remote = Array.isArray(res.models) ? res.models : [];
-    const byId = new Map(draft.models.map((m) => [m.id, m]));
-    const missingAt = Date.now();
-    for (const model of draft.models) {
-      model.detected = false;
-      model.isNew = false;
-      if (!model.missingSince) model.missingSince = missingAt;
-    }
-    let added = 0;
-    let kept = 0;
-    for (const item of remote) {
-      const id = String(item && item.id ? item.id : '').trim();
-      if (!id) continue;
-      const exist = byId.get(id);
-      if (exist) {
-        kept += 1;
-        exist.detected = true;
-        exist.isNew = false;
-        exist.missingSince = null;
-      } else {
-        draft.models.push({
-          id,
-          label: String((item && item.label) || id).trim() || id,
-          enabled: true,
-          reasoning: true,
-          detected: true,
-          isNew: true,
-          missingSince: null,
-        });
-        added += 1;
-      }
-    }
-    afterRowsChange();
-    const missing = draft.models.filter((model) => model.detected === false).length;
-    const msg = `检查到 ${remote.length} 个模型：新增 ${added} 个（默认启用并开启推理），已存在 ${kept} 个，未检测到 ${missing} 个`;
-    ctx.toast(msg, 'ok');
-    ctx.logLocal('info', msg);
-    if (refs.note) refs.note('ok', '已完成手动 /models 检查：新增模型默认启用并开启推理，未检测到的模型保留原启用状态；点「保存修改」写入结果。');
-  } catch (err) {
-    ctx.toastError(err, '拉取 /models 失败');
-  } finally {
-    draft.busy = false;
+  for (const model of models) {
+    if (detected.has(model.id)) continue;
+    model.detected = false;
+    delete model.isNew;
+    model.missingSince ??= Date.now();
   }
 }

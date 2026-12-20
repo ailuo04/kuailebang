@@ -4,6 +4,7 @@ import {
   CLIENT_NAMES,
   CLIENT_ORDER,
   modelHasClient,
+  emptyModelGuidance,
   clientButton,
   clientSwitch,
 } from './client-ui.js';
@@ -212,6 +213,7 @@ function nextStep(ctx, s) {
   if (!gateway.running) {
     return { text: `本地网关已启用但没有运行（端口 ${gateway.port || '未设置'}）。`, action: '去启动网关', run: () => ctx.navigate('settings') };
   }
+  if (!s.models.length && !s.status.models && !enabledModels) return emptyModelGuidance(ctx);
   if (!inject.enabled && !s.status.antigravity?.enabled && !s.status.orca?.enabled) {
     return enabledModels
       ? { text: `${enabledModels} 个启用模型可用；选择上方要接通的客户端。`, action: '查看客户端', run: () => ctx.navigate('clients') }
@@ -461,6 +463,12 @@ async function toggleInject(ctx, next) {
   const codexModels = s.clientScopedCounts.codex;
   if (next) {
     if (!codexModels) {
+      if (!s.models.length && !s.status.models) {
+        const guide = emptyModelGuidance(ctx);
+        ctx.toast(guide.text, 'warn');
+        guide.run();
+        return;
+      }
       ctx.toast('Codex 暂无已启用的模型：请先在 Codex 工作台启用至少一个模型', 'warn');
       ctx.navigate('codex');
       return;
@@ -627,8 +635,8 @@ async function restartChatGpt(ctx, button) {
     if (result.ok) {
       // 走 app.js 的全局流程时它已经吐过提示与日志，这里不再重复一遍。
       if (!result.handled) {
-        ctx.toast('已重启 ChatGPT 客户端：新的模型清单已加载', 'ok');
-        ctx.logLocal('info', '已重启 ChatGPT 客户端并加载新的模型清单');
+        ctx.toast('已重启 ChatGPT 客户端', 'ok');
+        ctx.logLocal('info', '已重启 ChatGPT 客户端');
       }
     } else if (!result.handled) {
       ctx.toast(`重启失败：${result.error || '未知错误'}`, 'error');

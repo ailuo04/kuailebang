@@ -313,23 +313,31 @@ async function launchChatGptAtLogin(commandLine = process.argv) {
   }
 }
 
-async function restoreChatGptPagePlugins() {
-  if (isSmoke) return; // 隔离截图不得挂接真实 ChatGPT 会话。
+async function restoreChatGptPagePlugins({ restartPort, retry = false, isCurrent = () => true } = {}) {
+  if (isSmoke) return []; // 隔离截图不得挂接真实 ChatGPT 会话。
+  if (restartPort) {
+    // 旧客户端已退出，不能把旧桥接的存在当成新客户端已加载。
+    stopUsageStatuslineBridge();
+    stopVoiceInputBridge();
+    stopChatGptBalanceBridge();
+    loginChatGptCdpPort = restartPort;
+  }
   const preferredPath = ctx?.store?.get?.()?.chatgpt?.executablePath || '';
   const imageName = preferredPath ? path.win32.basename(preferredPath) : undefined;
   if (ctx?.plugins?.isActive?.('usage-statusline')) {
     try { await ensureUsageGateway(ctx); }
     catch (error) { ctx?.log?.({ level: 'warn', msg: '用量信息栏依赖的本地网关准备失败: ' + error.message }); }
   }
-  let cdpPort = loginChatGptCdpPort;
+  let cdpPort = retry ? null : loginChatGptCdpPort;
   try {
     if (!cdpPort) cdpPort = await findChatGptDebugPort(imageName ? { imageName } : {});
-    if (cdpPort) await waitForTarget(cdpPort, { timeoutMs: 15000 });
+    if (cdpPort) await waitForTarget(cdpPort, { timeoutMs: restartPort ? 30000 : 15000 });
   } catch (error) {
     ctx?.log?.({ level: 'warn', msg: '等待 ChatGPT 插件注入页面失败: ' + error.message });
   }
+  if (!isCurrent()) return [];
   return restoreEnabledPagePlugins({
-    ctx, cdpPort, timeoutMs: 8000,
+    ctx, cdpPort, timeoutMs: restartPort ? 30000 : 8000, isCurrent,
     resumeUsageStatusline, resumeChatGptBalance, resumeVoiceInput,
   });
 }
@@ -672,6 +680,7 @@ async function boot() {
     ctx,
     updater,
     startup: { get: readStartupSettings, set: writeStartupSettings },
+    restorePagePlugins: ({ restartPort, isCurrent }) => restoreChatGptPagePlugins({ restartPort, retry: !restartPort, isCurrent }),
     onStatus: (s) => broadcast('gptplus:status', s),
     onLog: (e) => broadcast('gptplus:log', e),
   });

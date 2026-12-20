@@ -211,7 +211,7 @@ function createProviderClient({ store, timeoutMs = DEFAULT_TIMEOUT, fetchImpl } 
    * GET {baseUrl}/models
    * @returns {Promise<{ok:boolean, status?:number, latencyMs:number, error?:string, json?:any, text?:string}>}
    */
-  async function requestModels(id) {
+  async function requestModels(id, draft) {
     const started = Date.now();
     const fail = (error, extra) => ({
       ok: false,
@@ -222,7 +222,7 @@ function createProviderClient({ store, timeoutMs = DEFAULT_TIMEOUT, fetchImpl } 
 
     if (!doFetch) return fail('当前 Node 运行时没有可用的 fetch');
 
-    const provider = getProvider(id);
+    const provider = draft || getProvider(id);
     if (!provider) return fail(`提供商不存在: ${id}`);
 
     const base = trimBase(provider.baseUrl);
@@ -387,9 +387,9 @@ function createProviderClient({ store, timeoutMs = DEFAULT_TIMEOUT, fetchImpl } 
    * 拉取远端模型列表
    * @returns {Promise<{ok:boolean, models:{id:string,label:string}[], error?:string}>}
    */
-  async function fetchRemoteModels(id) {
+  async function fetchRemoteModels(id, draft) {
     try {
-      const r = await requestModels(id);
+      const r = await requestModels(id, draft);
       if (!r.ok) return { ok: false, models: [], error: r.error || '请求失败' };
       const list = extractList(r.json);
       if (!list) return { ok: false, models: [], error: '响应不是模型列表（缺少 data 数组）' };
@@ -414,9 +414,9 @@ function createProviderClient({ store, timeoutMs = DEFAULT_TIMEOUT, fetchImpl } 
   return {
     testProvider: async (id) => safeResult(await testProvider(id), id),
     testProviderModels: async (id, ids, capabilities) => safeResult(await testProviderModels(id, ids, capabilities), id),
-    fetchRemoteModels: async (id) => {
-      const result = await fetchRemoteModels(id);
-      return result.ok ? result : redactDiagnostic(result, [getProvider(id)]);
+    fetchRemoteModels: async (id, draft) => {
+      const result = await fetchRemoteModels(id, draft);
+      return result.ok ? result : redactDiagnostic(result, [draft || getProvider(id)]);
     },
     timeoutMs: limit,
   };

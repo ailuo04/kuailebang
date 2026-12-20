@@ -1735,20 +1735,16 @@ async function runChatGptRelaunchStep(wasNeeded) {
   try {
     const res = await api.relaunchChatGpt();
     if (res && res.ok) {
-      state.relaunchNeeded = false;
-      observedWriteAt = Math.max(observedWriteAt, Date.now());
-      if (res.injected === false) {
-        toast(`ChatGPT 已重启，但输入框用量栏注入失败：${res.injectError || '无法连接调试端口'}`, 'warn', 7000);
-      } else {
-        toast('已重启 ChatGPT 客户端：新的模型清单已加载', 'ok');
-      }
-      logLocal(res.injected === false ? 'warn' : 'info', res.injected === false
-        ? `ChatGPT 已重启，但输入框用量栏注入失败：${res.injectError || '无法连接调试端口'}`
-        : '已重启 ChatGPT 客户端并加载新的模型清单');
+      // 点击重启时已清除旧提醒。期间产生的写入属于下一次重启。
+      const message = state.relaunchNeeded ? 'ChatGPT 已重启，期间修改的配置仍待生效'
+        : res.pluginsPending ? 'ChatGPT 已重启，正在后台加载插件' : '已重启 ChatGPT 客户端';
+      toast(message, state.relaunchNeeded ? 'warn' : 'ok');
+      logLocal('info', message);
       return true;
     }
     state.relaunchNeeded = wasNeeded || state.relaunchNeeded;
-    toast(`重启失败：${(res && res.error) || '未知错误'}`, 'error');
+    if (res?.unconfirmed) toast(res.error, 'warn', 7000);
+    else toast(`重启失败：${res?.error || '未知错误'}`, 'error');
     return false;
   } catch (err) {
     state.relaunchNeeded = wasNeeded || state.relaunchNeeded;
@@ -2227,6 +2223,7 @@ function subscribe() {
   try {
     api.onLog((entry) => {
       handleIncomingLog(entry);
+      if (entry?.pluginWarning) toast(entry.msg, 'warn', 8000);
     });
   } catch (err) {
     logLocal('warn', `订阅日志事件失败: ${describeError(err)}`);

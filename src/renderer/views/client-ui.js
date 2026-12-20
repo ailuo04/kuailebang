@@ -15,6 +15,18 @@ export function normalizeClientList(clients, fallbackAll = true) {
   return out;
 }
 
+export function emptyModelGuidance(ctx) {
+  const providers = ctx.state.providers || [];
+  if (!providers.length) {
+    return { text: '请先添加提供商并填写模型。', action: '去添加提供商', run: () => ctx.navigate('providers') };
+  }
+  return {
+    text: '提供商尚未配置模型，请编辑提供商，拉取模型或手动填写模型 ID。',
+    action: providers.length === 1 ? '编辑提供商' : '去管理提供商',
+    run: () => providers.length === 1 ? ctx.openProviderForm(providers[0].id) : ctx.navigate('providers'),
+  };
+}
+
 export function modelHasClient(model, clientId) {
   if (!model) return false;
   if (Array.isArray(model.assignedClients)) return model.assignedClients.includes(clientId);

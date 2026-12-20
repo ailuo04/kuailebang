@@ -13,6 +13,7 @@ async function restoreEnabledPagePlugins({
   ctx,
   cdpPort,
   timeoutMs = 8000,
+  isCurrent = () => true,
   resumeUsageStatusline,
   resumeChatGptBalance,
   resumeVoiceInput,
@@ -31,6 +32,7 @@ async function restoreEnabledPagePlugins({
   if (Number.isInteger(cdpPort) && cdpPort > 0) options.findPort = async () => cdpPort;
   const results = [];
   for (const [id, restore] of steps) {
+    if (!isCurrent()) break;
     try {
       if (typeof restore !== 'function') throw new Error('插件注入器不可用');
       results.push({ id, ...(await restore(options)) });

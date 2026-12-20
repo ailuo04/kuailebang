@@ -699,7 +699,21 @@ function renderPluginCard(ctx, plugin) {
 
 export function renderPlugins(root, ctx, actions) {
   const plugins = ctx.state.plugins || [];
+  const canRetry = plugins.some(p => p.installed && p.enabled && ['usage-statusline', 'voice-input'].includes(p.id));
+  const retry = ctx.el('button', {
+    class: 'btn btn-ghost btn-sm', type: 'button', title: '重新加载已启用的插件，保留当前 ChatGPT 窗口',
+    on: { click: async () => {
+      if (retry.disabled) return;
+      retry.disabled = true;
+      try {
+        const result = await ctx.api.retryChatGptPlugins();
+        ctx.toast(result.ok ? 'ChatGPT 插件已就绪' : result.error + '，请确认客户端已打开并查看运行日志', result.ok ? 'ok' : 'warn');
+      } catch (error) { ctx.toastError(error, '重试加载插件失败'); }
+      finally { retry.disabled = false; }
+    } },
+  }, [ctx.icon('refresh', 13), ctx.el('span', { text: '重试加载插件' })]);
   actions.replaceChildren(
+    ...(canRetry ? [retry] : []),
     ctx.el('button', {
       class: 'btn btn-ghost btn-sm',
       type: 'button',

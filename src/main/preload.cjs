@@ -71,7 +71,7 @@ contextBridge.exposeInMainWorld('gptplus', {
   cancelProviderImport: (sessionId) => invoke('gptplus:provider:import:cancel', sessionId),
   testProvider: (id) => invoke('gptplus:provider:test', id),
   testProviderModels: (patch) => invoke('gptplus:provider:models:test', patch),
-  fetchRemoteModels: (id) => invoke('gptplus:provider:models:remote', id),
+  fetchRemoteModels: (input) => invoke('gptplus:provider:models:remote', input),
 
   // 对等共享只在主进程处理连接授权；令牌通过系统剪贴板交接，不返回渲染层。
   getPeerState: () => invoke('gptplus:peer:state:get'),
@@ -120,6 +120,7 @@ contextBridge.exposeInMainWorld('gptplus', {
   openCodexConfig: () => invoke('gptplus:codex:open-config'),
   openCodexAgents: () => invoke('gptplus:codex:open-agents'),
   relaunchChatGpt: () => invoke('gptplus:chatgpt:relaunch'),
+  retryChatGptPlugins: () => invoke('gptplus:chatgpt:plugins:retry'),
   setClientChannel: (patch) => invoke('gptplus:client:channel-set', patch),
   getAgyStatus: () => invoke('gptplus:client:agy-status'),
   launchAgy: () => invoke('gptplus:client:agy-launch'),
